@@ -57,6 +57,12 @@ jobs:
           OSS_ACCESS_KEY_SECRET: ${{ secrets.OSS_ACCESS_KEY_SECRET }}
         run: |
           set -euo pipefail
+          OSS_ACCESS_KEY_ID=$(printf '%s' "$OSS_ACCESS_KEY_ID" | tr -d '[:space:]')
+          OSS_ACCESS_KEY_SECRET=$(printf '%s' "$OSS_ACCESS_KEY_SECRET" | tr -d '[:space:]')
+          test -n "$OSS_ACCESS_KEY_ID" && test -n "$OSS_ACCESS_KEY_SECRET"
+          echo "::add-mask::$OSS_ACCESS_KEY_ID"
+          echo "::add-mask::$OSS_ACCESS_KEY_SECRET"
+          export OSS_ACCESS_KEY_ID OSS_ACCESS_KEY_SECRET
           apk="$RUNNER_TEMP/andless_dashboard.apk"
           sha=386cbf6beec136701a48b9f6a8360fd50106202fdcae556949440c13e5434217
           commit=8a656b468865f3dc4af4073e412644550dcda40d
@@ -64,9 +70,11 @@ jobs:
           bucket=oss://quic-console-ota
           latest="$bucket/dashboard-android/release/latest.json"
           manifest="$RUNNER_TEMP/manifest.json"
-          ossutil cp "$latest" "$RUNNER_TEMP/previous-latest.json" --force
+          echo "Read the current Android release manifest"
+          timeout 40s ossutil cp "$latest" "$RUNNER_TEMP/previous-latest.json" --force
           jq -e '.version == "0.0.62" and .commit == "80987fe00899f572d28573ed7c5f3f0bc10b9bd7"' "$RUNNER_TEMP/previous-latest.json" >/dev/null
-          ossutil ls "$bucket/$prefix/" --recursive > "$RUNNER_TEMP/versioned-list.txt"
+          echo "Check storage for previously published 0.0.63 objects"
+          timeout 40s ossutil ls "$bucket/$prefix/" --recursive > "$RUNNER_TEMP/versioned-list.txt"
           if grep -Eq '/(andless_dashboard\.apk|manifest\.json)([[:space:]]|$)' "$RUNNER_TEMP/versioned-list.txt"; then
             echo "::error::A versioned release object already exists"
             exit 1
@@ -75,8 +83,10 @@ jobs:
               force:false,changelog:$notes[0].changelog,release_notes_url:$notes[0].release_notes_url,
               device_requirements:{product:"andless-pro",variant:"spi-nand-128m",minimum_firmware:"1.0.13"},
               artifacts:{android:{filename:"andless_dashboard.apk",object_key:$key,sha256:$sha,size:207933307}}}' > "$manifest"
-          ossutil cp "$apk" "$bucket/$prefix/andless_dashboard.apk" --force             --content-type application/vnd.android.package-archive --cache-control "public, max-age=31536000, immutable"             --metadata "version=0.0.63" --metadata "build-code=219" --metadata "source-commit=$commit"
-          ossutil cp "$bucket/$prefix/andless_dashboard.apk" "$RUNNER_TEMP/oss-roundtrip.apk" --force
+          echo "Upload the signed Android APK"
+          timeout 240s ossutil cp "$apk" "$bucket/$prefix/andless_dashboard.apk" --force             --content-type application/vnd.android.package-archive --cache-control "public, max-age=31536000, immutable"             --metadata "version=0.0.63" --metadata "build-code=219" --metadata "source-commit=$commit"
+          echo "Read back and hash the uploaded APK"
+          timeout 240s ossutil cp "$bucket/$prefix/andless_dashboard.apk" "$RUNNER_TEMP/oss-roundtrip.apk" --force
           echo "$sha  $RUNNER_TEMP/oss-roundtrip.apk" | sha256sum --check
           ossutil cp "$manifest" "$bucket/$prefix/manifest.json" --force             --content-type application/json --cache-control "public, max-age=31536000, immutable"
           ossutil cp "$latest" "$RUNNER_TEMP/current-latest.json" --force
