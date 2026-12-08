@@ -1,0 +1,86 @@
+name: Publish verified Android 0.0.63 build 219
+on:
+  workflow_dispatch:
+permissions:
+  contents: write
+concurrency:
+  group: android-v0.0.63-release
+  cancel-in-progress: false
+jobs:
+  publish:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    env:
+      GH_TOKEN: ${{ github.token }}
+      OSS_REGION: cn-shanghai
+      OSS_ENDPOINT: https://oss-cn-shanghai.aliyuncs.com
+    steps:
+      - name: Verify draft asset and canonical update notes
+        shell: bash
+        run: |
+          set -euo pipefail
+          gh api "repos/$GITHUB_REPOSITORY/releases/473914230" > "$RUNNER_TEMP/staged-release.json"
+          jq -e '.draft == true and .tag_name == "staging-android-0.0.63-219-20261208" and (
+            [.assets[] | select(.id == 850976715 and .state == "uploaded" and .size == 207933307 and
+            .digest == "sha256:386cbf6beec136701a48b9f6a8360fd50106202fdcae556949440c13e5434217")] | length == 1
+          )' "$RUNNER_TEMP/staged-release.json" >/dev/null
+          if gh api "repos/$GITHUB_REPOSITORY/git/ref/tags/v0.0.63" --silent; then
+            echo "::error::v0.0.63 already exists"
+            exit 1
+          fi
+          apk="$RUNNER_TEMP/andless_dashboard.apk"
+          gh api -H 'Accept: application/octet-stream' "repos/$GITHUB_REPOSITORY/releases/assets/850976715" > "$apk"
+          echo "386cbf6beec136701a48b9f6a8360fd50106202fdcae556949440c13e5434217  $apk" | sha256sum --check
+          signatures=$("$ANDROID_HOME/build-tools/36.0.0/apksigner" verify --print-certs "$apk")
+          grep -Fx 'Signer #1 certificate SHA-256 digest: a91a3be3a0fd08e8cd3529dc4b73398f75f35f127ecae25a3205452d5db6efc6' <<< "$signatures"
+          "$ANDROID_HOME/build-tools/36.0.0/aapt" dump badging "$apk" > "$RUNNER_TEMP/badging.txt"
+          grep -E "^package: name='com.andless.dashboard' versionCode='219' versionName='0.0.63'" "$RUNNER_TEMP/badging.txt"
+          notes_url="https://www.andless.tech/changelog/android/0.0.63/"
+          curl --fail --silent --show-error --proto '=https' --max-time 30 --retry 2 "${notes_url}metadata.json" --output "$RUNNER_TEMP/release-notes.json"
+          jq -e --arg url "$notes_url" '.app == "dashboard-android" and .channel == "release" and .version == "0.0.63" and
+            .release_notes_url == $url and .force == false and (.changelog | type == "string" and length > 0 and utf8bytelength <= 16000)'             "$RUNNER_TEMP/release-notes.json" >/dev/null
+      - name: Install ossutil
+        shell: bash
+        run: |
+          set -euo pipefail
+          archive="$RUNNER_TEMP/ossutil.zip"
+          curl --fail --silent --show-error --location --retry 3             https://gosspublic.alicdn.com/ossutil/v2/2.3.0/ossutil-2.3.0-linux-amd64.zip --output "$archive"
+          echo "3ae4d9fc85a7a6e9f5654d1599766f1a3a42a3692870887b5ae9338d582ef65a  $archive" | sha256sum --check
+          unzip -q "$archive" -d "$RUNNER_TEMP"
+          bin="$RUNNER_TEMP/ossutil-2.3.0-linux-amd64"
+          chmod 755 "$bin/ossutil"
+          echo "$bin" >> "$GITHUB_PATH"
+      - name: Publish verified APK and update the release channel
+        shell: bash
+        env:
+          OSS_ACCESS_KEY_ID: ${{ secrets.OSS_ACCESS_KEY_ID }}
+          OSS_ACCESS_KEY_SECRET: ${{ secrets.OSS_ACCESS_KEY_SECRET }}
+        run: |
+          set -euo pipefail
+          apk="$RUNNER_TEMP/andless_dashboard.apk"
+          sha=386cbf6beec136701a48b9f6a8360fd50106202fdcae556949440c13e5434217
+          commit=8a656b468865f3dc4af4073e412644550dcda40d
+          prefix=dashboard-android/release/versions/v0.0.63
+          bucket=oss://quic-console-ota
+          latest="$bucket/dashboard-android/release/latest.json"
+          manifest="$RUNNER_TEMP/manifest.json"
+          ossutil cp "$latest" "$RUNNER_TEMP/previous-latest.json" --force
+          jq -e '.version == "0.0.62" and .commit == "80987fe00899f572d28573ed7c5f3f0bc10b9bd7"' "$RUNNER_TEMP/previous-latest.json" >/dev/null
+          ossutil ls "$bucket/$prefix/" --recursive > "$RUNNER_TEMP/versioned-list.txt"
+          if grep -Eq '/(andless_dashboard\.apk|manifest\.json)([[:space:]]|$)' "$RUNNER_TEMP/versioned-list.txt"; then
+            echo "::error::A versioned release object already exists"
+            exit 1
+          fi
+          jq -n --slurpfile notes "$RUNNER_TEMP/release-notes.json" --arg commit "$commit"             --arg key "$prefix/andless_dashboard.apk" --arg sha "$sha"             '{schema_version:2,app:"dashboard-android",channel:"release",version:"0.0.63",commit:$commit,build_time:"2026-12-07T15:56:58Z",
+              force:false,changelog:$notes[0].changelog,release_notes_url:$notes[0].release_notes_url,
+              device_requirements:{product:"andless-pro",variant:"spi-nand-128m",minimum_firmware:"1.0.13"},
+              artifacts:{android:{filename:"andless_dashboard.apk",object_key:$key,sha256:$sha,size:207933307}}}' > "$manifest"
+          ossutil cp "$apk" "$bucket/$prefix/andless_dashboard.apk" --force             --content-type application/vnd.android.package-archive --cache-control "public, max-age=31536000, immutable"             --metadata "version=0.0.63" --metadata "build-code=219" --metadata "source-commit=$commit"
+          ossutil cp "$bucket/$prefix/andless_dashboard.apk" "$RUNNER_TEMP/oss-roundtrip.apk" --force
+          echo "$sha  $RUNNER_TEMP/oss-roundtrip.apk" | sha256sum --check
+          ossutil cp "$manifest" "$bucket/$prefix/manifest.json" --force             --content-type application/json --cache-control "public, max-age=31536000, immutable"
+          ossutil cp "$latest" "$RUNNER_TEMP/current-latest.json" --force
+          cmp "$RUNNER_TEMP/previous-latest.json" "$RUNNER_TEMP/current-latest.json"
+          ossutil cp "$manifest" "$latest" --force             --content-type application/json --cache-control "no-cache, no-store, must-revalidate"
+          ossutil cp "$latest" "$RUNNER_TEMP/published-latest.json" --force
+          cmp "$manifest" "$RUNNER_TEMP/published-latest.json"
